@@ -21,6 +21,18 @@ const PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
 const MIN_RECONNECT_BACKOFF: std::time::Duration = std::time::Duration::from_millis(500);
 const MAX_RECONNECT_BACKOFF: std::time::Duration = std::time::Duration::from_secs(8);
 
+/// How long the two peer connections get to find each other once the
+/// descriptions are exchanged. libdatachannel gives up by itself after about 40
+/// seconds; a browser with no candidate of its own never does.
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// How long a connection that has failed before it ever came up is given to
+/// recover, while the peer's candidates may still be on their way. A browser
+/// reports `Failed` as soon as it has no pair left to try, so a connection that
+/// can only go through a relay fails on the peer's first candidate, a LAN
+/// address the relay refuses, and recovers when a reachable one arrives.
+const FAILURE_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// How many times the first dial is tried when it fails on the transport. A
 /// connection that drops mid-handshake is common on long, lossy routes (from
 /// mainland China to Cloudflare's overseas edges, a TCP close without a TLS
@@ -669,7 +681,27 @@ pub async fn connect(
 
         let mut ping_interval = time::Ticker::every(PING_INTERVAL);
 
+        // Whether the websocket can still bring the peer's candidates. Once it
+        // has closed it must not be read again: it is ready at once, every time,
+        // so this loop would never yield, which takes a core natively and freezes
+        // the page in a browser.
+        let mut signaling_open = true;
+
+        // Why the connection has failed, if it has, and how long it has left to
+        // recover.
+        let mut failure = None;
+        let grace = time::sleep(FAILURE_GRACE);
+        let deadline = time::sleep(CONNECT_TIMEOUT);
+        futures_util::pin_mut!(grace, deadline);
+
         let outcome: Result<(), Error> = loop {
+            // With no more candidates to come, a failure is final.
+            if !signaling_open {
+                if let Some(e) = failure.take() {
+                    break Err(e);
+                }
+            }
+
             tokio::select! {
                 // The peer connection's own events are the authority on when we're
                 // up, and the source of the local candidates we trickle out.
@@ -685,10 +717,19 @@ pub async fn connect(
                     }
                     Some(datachannel_wrapper::PeerConnectionEvent::ConnectionStateChange(c)) => match c {
                         datachannel_wrapper::ConnectionState::Connected => break Ok(()),
-                        datachannel_wrapper::ConnectionState::Disconnected => break Err(Error::PeerConnectionDisconnected),
-                        datachannel_wrapper::ConnectionState::Failed => break Err(Error::PeerConnectionFailed),
-                        datachannel_wrapper::ConnectionState::Closed => break Err(Error::PeerConnectionClosed),
-                        _ => {}
+                        datachannel_wrapper::ConnectionState::Disconnected => {
+                            failure = Some(Error::PeerConnectionDisconnected);
+                            grace.set(time::sleep(FAILURE_GRACE));
+                        }
+                        datachannel_wrapper::ConnectionState::Failed => {
+                            failure = Some(Error::PeerConnectionFailed);
+                            grace.set(time::sleep(FAILURE_GRACE));
+                        }
+                        // Final. If it failed first, that is the reason to give.
+                        datachannel_wrapper::ConnectionState::Closed => {
+                            break Err(failure.take().unwrap_or(Error::PeerConnectionClosed));
+                        }
+                        datachannel_wrapper::ConnectionState::Connecting => failure = None,
                     },
                     Some(_) => {}
                     None => {
@@ -703,9 +744,9 @@ pub async fn connect(
                 // the socket dies here the already-exchanged candidates usually
                 // suffice, so a read error isn't fatal; we keep waiting on the
                 // connection state above.
-                msg = time::timeout(READ_TIMEOUT, signaling_stream.try_next()) => {
-                    if let Ok(Ok(Some(ws::Frame::Binary(d)))) = msg.map(|r| r.map(|m| m.map(ws::classify))) {
-                        if let Ok(crate::proto::signaling::Packet {
+                msg = time::timeout(READ_TIMEOUT, signaling_stream.try_next()), if signaling_open => {
+                    match msg.map(|r| r.map(|m| m.map(ws::classify))) {
+                        Ok(Ok(Some(ws::Frame::Binary(d)))) => if let Ok(crate::proto::signaling::Packet {
                             which: Some(crate::proto::signaling::packet::Which::IceCandidate(c)),
                         }) = crate::proto::signaling::Packet::decode(d.as_slice())
                         {
@@ -717,10 +758,16 @@ pub async fn connect(
                             {
                                 log::warn!("signaling: peer candidate rejected: {e}");
                             }
-                        }
+                        },
+                        Ok(Ok(Some(ws::Frame::Ignored))) | Err(_) => {}
+                        Ok(Ok(Some(ws::Frame::Closed)) | Ok(None) | Err(_)) => signaling_open = false,
                     }
                 }
-                _ = ping_interval.tick() => {
+                _ = grace.as_mut(), if failure.is_some() => {
+                    break Err(failure.take().unwrap_or(Error::PeerConnectionFailed));
+                }
+                _ = deadline.as_mut() => break Err(Error::PeerConnectionFailed),
+                _ = ping_interval.tick(), if signaling_open => {
                     let _ = send_signal(
                         &mut signaling_stream,
                         crate::proto::signaling::packet::Which::Ping(crate::proto::signaling::packet::Ping {}),
