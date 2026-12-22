@@ -1,4 +1,3 @@
-use futures_util::StreamExt;
 use futures_util::TryStreamExt;
 use prost::Message;
 
@@ -22,8 +21,8 @@ const MIN_RECONNECT_BACKOFF: std::time::Duration = std::time::Duration::from_mil
 const MAX_RECONNECT_BACKOFF: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// How long the two peer connections get to find each other once the
-/// descriptions are exchanged. libdatachannel gives up by itself after about 40
-/// seconds; a browser with no candidate of its own never does.
+/// descriptions are exchanged. (A browser with no candidate of its own never
+/// gives up by itself.)
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
 
 /// How long a connection that has failed before it ever came up is given to
@@ -40,84 +39,48 @@ const FAILURE_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 /// next try. With the backoff above, the tries span about 8 seconds of waits.
 const INITIAL_DIAL_ATTEMPTS: u32 = 5;
 
-/// One data channel's `(label, init)`. The caller owns the channel policy
+/// One data channel's `(label, options)`. The caller owns the channel policy
 /// (label / stream id / reliability) rather than this crate hardcoding it, and
 /// passes every channel the session needs so they're all created together,
-/// before the offer. The `init` is cloned per attempt because [`connect`]
-/// recreates the channels on every transparent reconnect (and creating one
-/// consumes its `init`).
-pub type ChannelSpec = (&'static str, datachannel_wrapper::DataChannelInit);
+/// before the offer: [`connect`] recreates them on every transparent reconnect.
+pub type ChannelSpec = (&'static str, deacy::ChannelOptions);
 
 /// Build a fresh peer connection, create every requested channel on it, then
 /// generate the offer. Returns as soon as the offer exists — ICE candidates are
 /// trickled separately as they gather, so it ships before gathering finishes,
 /// and any that arrived in the meantime come back for the caller to buffer.
 /// Channels come back in the same order as `channels`.
-///
-/// Auto-negotiation is disabled and the offer is driven explicitly *after* all
-/// channels exist: relying on auto-negotiation here raced the channel creation,
-/// because creating the first channel kicks off offer generation + gathering on
-/// libdatachannel's own thread, and a second `create_data_channel` landing
-/// mid-negotiation made the captured `local_description` intermittently
-/// inconsistent. One explicit `set_local_description` after both channels are
-/// registered is deterministic (and mirrors the direct transport's bring-up).
-async fn create_data_channels(
-    rtc_config: datachannel_wrapper::RtcConfig,
+async fn offer(
+    config: deacy::Configuration,
     channels: &[ChannelSpec],
-) -> Result<
-    (
-        Vec<datachannel_wrapper::DataChannel>,
-        datachannel_wrapper::EventReceiver,
-        datachannel_wrapper::PeerConnection,
-        datachannel_wrapper::SessionDescription,
-        Vec<String>,
-    ),
-    Error,
-> {
-    let (mut peer_conn, mut event_rx) = datachannel_wrapper::PeerConnection::new(rtc_config)?;
-
-    let dcs = channels
+) -> Result<(deacy::PeerConnection, Vec<deacy::ChannelId>, String, Vec<String>), Error> {
+    let mut peer_conn = deacy::PeerConnection::new(config)?;
+    let ids = channels
         .iter()
-        .map(|(label, init)| peer_conn.create_data_channel(label, init.clone()))
+        .map(|(label, options)| peer_conn.create_channel(label, *options))
         .collect::<Result<Vec<_>, _>>()?;
-
-    // All channels registered — now drive the single offer that puts them all
-    // in the initial association and starts gathering.
-    peer_conn.set_local_description(datachannel_wrapper::SdpType::Offer, None)?;
     let mut early_candidates = Vec::new();
-    let offer = await_local_description(&mut event_rx, &mut early_candidates).await?;
-
-    Ok((dcs, event_rx, peer_conn, offer, early_candidates))
+    let sdp = describe(&mut peer_conn, deacy::SdpType::Offer, &mut early_candidates).await?;
+    Ok((peer_conn, ids, sdp, early_candidates))
 }
 
-/// Wait for the local description we just asked for.
-///
-/// libdatachannel has one ready by the time `set_local_description` returns,
-/// but a browser cannot: `createOffer` / `createAnswer` are Promises, so the
-/// description exists only once the microtask queue gets to it. Both targets
-/// report it the same way — as a `SessionDescription` event — so awaiting that
-/// is the one shape that's correct on either. Candidates gathered while we wait
-/// are buffered, exactly as the exchange loop buffers them.
-async fn await_local_description(
-    event_rx: &mut datachannel_wrapper::EventReceiver,
+/// Make this side's description, and wait for it: a browser makes one in its
+/// own time. Candidates gathered while we wait are buffered, exactly as the
+/// exchange loop buffers them.
+async fn describe(
+    peer_conn: &mut deacy::PeerConnection,
+    sdp_type: deacy::SdpType,
     pending_local_candidates: &mut Vec<String>,
-) -> Result<datachannel_wrapper::SessionDescription, Error> {
+) -> Result<String, Error> {
+    peer_conn.set_local_description(sdp_type)?;
     loop {
-        match event_rx.next().await {
-            Some(datachannel_wrapper::PeerConnectionEvent::SessionDescription(sdp)) => return Ok(sdp),
-            Some(datachannel_wrapper::PeerConnectionEvent::IceCandidate(c)) => {
-                pending_local_candidates.push(c.candidate)
-            }
+        match peer_conn.event().await {
+            Some(deacy::Event::Description(sdp)) => return Ok(sdp),
+            Some(deacy::Event::Candidate(c)) => pending_local_candidates.push(c),
+            // (A description the browser couldn't make fails the connection.)
+            Some(deacy::Event::State(deacy::State::Failed)) => return Err(Error::PeerConnectionFailed),
+            None => return Err(Error::PeerConnectionClosed),
             Some(_) => continue,
-            // The peer connection died before it could produce one — a
-            // failed createOffer/createAnswer drives it straight to Failed.
-            None => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::ConnectionAborted,
-                    "the peer connection failed before it produced a local description",
-                )
-                .into())
-            }
         }
     }
 }
@@ -159,6 +122,9 @@ pub enum Error {
     #[error("unexpected packet: {0:?}")]
     UnexpectedPacket(crate::proto::signaling::Packet),
 
+    #[error("peer connection: {0}")]
+    PeerConnection(#[from] deacy::Error),
+
     #[error("peer connection unexpectedly disconnected")]
     PeerConnectionDisconnected,
 
@@ -198,20 +164,26 @@ fn is_transient(e: &Error) -> bool {
     }
 }
 
-/// The successful outcome of [`connect`]: the negotiated data channels and peer
-/// connection, plus both ends' DTLS certificate fingerprints (raw SHA-256
+/// The successful outcome of [`connect`]: the connected peer connection and its
+/// channels, plus both ends' DTLS certificate fingerprints (raw SHA-256
 /// digest bytes) as observed during the SDP exchange. The fingerprints let the
 /// caller bind a later reconnect rendezvous to *this* connection's cryptographic
 /// identities — per-connection, high-entropy, never persisted — rather than to a
 /// value (like a game RNG seed) that might leak through other channels.
 ///
-/// `local_fingerprint` is parsed from our own offer/answer SDP; `peer_fingerprint`
-/// from the remote description libdatachannel verified against the peer's
-/// certificate. Either may be empty if it couldn't be parsed — callers must
-/// tolerate that.
+/// `local_dtls_fingerprint` is parsed from our own offer/answer SDP;
+/// `peer_dtls_fingerprint` from the remote description the connection verified
+/// against the peer's certificate. Either may be empty if it couldn't be parsed
+/// — callers must tolerate that.
 pub struct Connected {
-    pub channels: Vec<datachannel_wrapper::DataChannel>,
-    pub peer_conn: datachannel_wrapper::PeerConnection,
+    pub peer_conn: deacy::PeerConnection,
+    /// In the order they were asked for.
+    pub channels: Vec<deacy::ChannelId>,
+    /// What the connection said of its channels before it was up: these come
+    /// before its next event.
+    pub early_events: Vec<deacy::Event>,
+    /// Whether our description was the offer, rather than the answer.
+    pub is_offerer: bool,
     pub local_dtls_fingerprint: Vec<u8>,
     pub peer_dtls_fingerprint: Vec<u8>,
 }
@@ -228,7 +200,7 @@ pub type Connecting = futures_util::future::LocalBoxFuture<'static, Result<Conne
 /// SHA-256 digest bytes. SDP carries it as an `a=fingerprint:sha-256 <hex>`
 /// attribute whose value is colon-separated, hex-encoded octets (e.g.
 /// `AA:BB:...`). Returns `None` if there's no SHA-256 fingerprint line or it
-/// doesn't decode; only `sha-256` is accepted (what libdatachannel emits).
+/// doesn't decode; only `sha-256` is accepted (what everyone emits).
 fn parse_dtls_fingerprint(sdp: &str) -> Option<Vec<u8>> {
     for line in sdp.lines() {
         let Some(rest) = line.trim().strip_prefix("a=fingerprint:") else {
@@ -266,9 +238,8 @@ async fn establish(
 ) -> Result<
     (
         SignalingStream,
-        Vec<datachannel_wrapper::DataChannel>,
-        datachannel_wrapper::EventReceiver,
-        datachannel_wrapper::PeerConnection,
+        deacy::PeerConnection,
+        Vec<deacy::ChannelId>,
         String,
         Vec<String>,
     ),
@@ -316,52 +287,33 @@ async fn establish(
 
     log::info!("hello received from signaling stream: {:?}", hello);
 
-    let mut rtc_config = datachannel_wrapper::RtcConfig::new(
-        &hello
-            .ice_servers
-            .into_iter()
-            .flat_map(|ice_server| {
-                ice_server
+    let ice_servers = hello
+        .ice_servers
+        .into_iter()
+        .map(|mut server| {
+            if use_relay == Some(false) {
+                server
                     .urls
-                    .into_iter()
-                    .flat_map(|url| {
-                        let Some(colon_idx) = url.chars().position(|c| c == ':') else {
-                            return vec![];
-                        };
-
-                        let proto = &url[..colon_idx];
-                        let rest = &url[colon_idx + 1..];
-
-                        if (proto == "turn" || proto == "turns") && use_relay == Some(false) {
-                            return vec![];
-                        }
-
-                        // libdatachannel doesn't support TURN over TCP: in fact, it explodes!
-                        if url.chars().skip_while(|c| *c != '?').collect::<String>() == "?transport=tcp" {
-                            return vec![];
-                        }
-
-                        if let (Some(username), Some(credential)) = (&ice_server.username, &ice_server.credential) {
-                            vec![format!(
-                                "{}:{}:{}@{}",
-                                proto,
-                                urlencoding::encode(username),
-                                urlencoding::encode(credential),
-                                rest
-                            )]
-                        } else {
-                            vec![format!("{}:{}", proto, rest)]
-                        }
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>(),
-    );
-    if use_relay == Some(true) {
-        rtc_config.ice_transport_policy = datachannel_wrapper::TransportPolicy::Relay;
-    }
-    rtc_config.disable_auto_negotiation = true;
-    let (dcs, event_rx, peer_conn, offer, early_candidates) = create_data_channels(rtc_config, channels).await?;
+                    .retain(|url| !url.starts_with("turn:") && !url.starts_with("turns:"));
+            }
+            deacy::IceServer {
+                urls: server.urls,
+                username: server.username.unwrap_or_default(),
+                credential: server.credential.unwrap_or_default(),
+            }
+        })
+        .filter(|server| !server.urls.is_empty())
+        .collect();
+    let config = deacy::Configuration {
+        ice_servers,
+        relay_only: use_relay == Some(true),
+        #[cfg(not(target_arch = "wasm32"))]
+        native: deacy::Options {
+            checks_for: CONNECT_TIMEOUT,
+            ..Default::default()
+        },
+    };
+    let (peer_conn, ids, offer_sdp, early_candidates) = offer(config, channels).await?;
 
     ws::send_binary(
         &mut signaling_stream,
@@ -369,7 +321,7 @@ async fn establish(
             which: Some(crate::proto::signaling::packet::Which::Start(
                 crate::proto::signaling::packet::Start {
                     protocol_version,
-                    offer_sdp: offer.sdp.clone(),
+                    offer_sdp: offer_sdp.clone(),
                     connection_id: connection_id.to_vec(),
                 },
             )),
@@ -378,7 +330,7 @@ async fn establish(
     )
     .await?;
 
-    Ok((signaling_stream, dcs, event_rx, peer_conn, offer.sdp, early_candidates))
+    Ok((signaling_stream, peer_conn, ids, offer_sdp, early_candidates))
 }
 
 /// Outcome of waiting on a single signaling websocket for the peer to begin the
@@ -388,12 +340,6 @@ enum WaitOutcome {
     /// it). The peer has committed to this handshake — `peer_conn` now holds the
     /// remote description and we proceed to the ICE phase. Carries both sides'
     /// SDP as exchanged.
-    ///
-    /// The SDPs come back rather than being read off the peer connection
-    /// afterwards because a browser applies a description asynchronously —
-    /// `set_remote_description` has only *queued* it by the time it returns,
-    /// so reading it straight back finds nothing there. What crossed the wire
-    /// is what both targets agree on.
     Exchanged {
         /// The answer we sent, when we were the polite side. `None` when we
         /// offered — the offer we already have stands as our local SDP.
@@ -415,8 +361,7 @@ enum WaitOutcome {
 /// anything become `Dropped`, which the caller may transparently reconnect.
 async fn wait_for_exchange(
     signaling_stream: &mut SignalingStream,
-    event_rx: &mut datachannel_wrapper::EventReceiver,
-    peer_conn: &mut datachannel_wrapper::PeerConnection,
+    peer_conn: &mut deacy::PeerConnection,
     pending_local_candidates: &mut Vec<String>,
 ) -> Result<WaitOutcome, Error> {
     let mut ping_interval = time::Ticker::every(PING_INTERVAL);
@@ -428,9 +373,11 @@ async fn wait_for_exchange(
             // has our offer/answer); they're flushed right after. No connection
             // state can change before a remote description exists, so anything
             // else is ignored.
-            event = event_rx.next() => {
-                if let Some(datachannel_wrapper::PeerConnectionEvent::IceCandidate(c)) = event {
-                    pending_local_candidates.push(c.candidate);
+            event = peer_conn.event() => {
+                match event {
+                    Some(deacy::Event::Candidate(c)) => pending_local_candidates.push(c),
+                    None => return Err(Error::PeerConnectionClosed),
+                    Some(_) => {}
                 }
                 continue;
             }
@@ -500,24 +447,15 @@ async fn wait_for_exchange(
 
                 // From here on the peer has committed to this offer: any failure
                 // is fatal, never a reconnect.
-                peer_conn.set_local_description(datachannel_wrapper::SdpType::Rollback, None)?;
-                peer_conn.set_remote_description(datachannel_wrapper::SessionDescription {
-                    sdp_type: datachannel_wrapper::SdpType::Offer,
-                    sdp: offer.sdp.clone(),
-                })?;
-                // Auto-negotiation is off (see `create_data_channels`), so the
-                // answer is generated explicitly rather than implied by applying
-                // the remote offer — otherwise `local_description` below would be
-                // read before the answer existed.
-                peer_conn.set_local_description(datachannel_wrapper::SdpType::Answer, None)?;
-
-                let local_description = await_local_description(event_rx, pending_local_candidates).await?;
+                // (The peer's offer takes the place of ours.)
+                peer_conn.set_remote_description(deacy::SdpType::Offer, &offer.sdp)?;
+                let answer_sdp = describe(peer_conn, deacy::SdpType::Answer, pending_local_candidates).await?;
                 ws::send_binary(
                     signaling_stream,
                     crate::proto::signaling::Packet {
                         which: Some(crate::proto::signaling::packet::Which::Answer(
                             crate::proto::signaling::packet::Answer {
-                                sdp: local_description.sdp.clone(),
+                                sdp: answer_sdp.clone(),
                             },
                         )),
                     }
@@ -526,17 +464,14 @@ async fn wait_for_exchange(
                 .await?;
                 log::info!("sent answer to impolite side");
                 return Ok(WaitOutcome::Exchanged {
-                    local_sdp: Some(local_description.sdp),
+                    local_sdp: Some(answer_sdp),
                     remote_sdp: offer.sdp.clone(),
                 });
             }
             Some(crate::proto::signaling::packet::Which::Answer(answer)) => {
                 log::info!("received an answer, this is the impolite side");
 
-                peer_conn.set_remote_description(datachannel_wrapper::SessionDescription {
-                    sdp_type: datachannel_wrapper::SdpType::Answer,
-                    sdp: answer.sdp.clone(),
-                })?;
+                peer_conn.set_remote_description(deacy::SdpType::Answer, &answer.sdp)?;
                 return Ok(WaitOutcome::Exchanged {
                     // We offered, so the offer we sent is still our local SDP.
                     local_sdp: None,
@@ -570,7 +505,7 @@ pub async fn connect(
     // reconnects only kick in once we've successfully connected at least once.
     let mut backoff = MIN_RECONNECT_BACKOFF;
     let mut attempt = 1;
-    let (mut signaling_stream, mut dcs, mut event_rx, mut peer_conn, mut local_sdp, early_candidates) = loop {
+    let (mut signaling_stream, mut peer_conn, mut ids, mut local_sdp, early_candidates) = loop {
         match establish(addr, session_id, use_relay, protocol_version, &connection_id, &channels).await {
             Ok(established) => break established,
             Err(e) if attempt < INITIAL_DIAL_ATTEMPTS && is_transient(&e) => {
@@ -595,21 +530,16 @@ pub async fn connect(
         // Wait for the peer to start the SDP exchange. As long as the peer hasn't
         // started, a websocket drop is recoverable: tear everything down and dial
         // again with a fresh peer connection / offer.
+        let mut is_offerer = true;
         let remote_sdp = loop {
-            match wait_for_exchange(
-                &mut signaling_stream,
-                &mut event_rx,
-                &mut peer_conn,
-                &mut pending_local_candidates,
-            )
-            .await?
-            {
+            match wait_for_exchange(&mut signaling_stream, &mut peer_conn, &mut pending_local_candidates).await? {
                 WaitOutcome::Exchanged {
                     local_sdp: answered,
                     remote_sdp,
                 } => {
                     if let Some(answered) = answered {
                         local_sdp = answered;
+                        is_offerer = false;
                     }
                     break remote_sdp;
                 }
@@ -630,11 +560,10 @@ pub async fn connect(
                         )
                         .await
                         {
-                            Ok((s, d, e, p, sdp, early)) => {
+                            Ok((s, p, i, sdp, early)) => {
                                 signaling_stream = s;
-                                dcs = d;
-                                event_rx = e;
                                 peer_conn = p;
+                                ids = i;
                                 local_sdp = sdp;
                                 // Fresh peer connection → the old buffer is stale;
                                 // what this attempt has gathered so far replaces it.
@@ -687,6 +616,9 @@ pub async fn connect(
         // the page in a browser.
         let mut signaling_open = true;
 
+        // (The channels may open a moment before the connection says it is up.)
+        let mut early_events = Vec::new();
+
         // Why the connection has failed, if it has, and how long it has left to
         // recover.
         let mut failure = None;
@@ -705,40 +637,35 @@ pub async fn connect(
             tokio::select! {
                 // The peer connection's own events are the authority on when we're
                 // up, and the source of the local candidates we trickle out.
-                ev = event_rx.next() => match ev {
-                    Some(datachannel_wrapper::PeerConnectionEvent::IceCandidate(c)) => {
+                ev = peer_conn.event() => match ev {
+                    Some(deacy::Event::Candidate(candidate)) => {
                         let _ = send_signal(
                             &mut signaling_stream,
                             crate::proto::signaling::packet::Which::IceCandidate(
-                                crate::proto::signaling::packet::IceCandidate { candidate: c.candidate },
+                                crate::proto::signaling::packet::IceCandidate { candidate },
                             ),
                         )
                         .await;
                     }
-                    Some(datachannel_wrapper::PeerConnectionEvent::ConnectionStateChange(c)) => match c {
-                        datachannel_wrapper::ConnectionState::Connected => break Ok(()),
-                        datachannel_wrapper::ConnectionState::Disconnected => {
+                    Some(deacy::Event::State(state)) => match state {
+                        deacy::State::Connected => break Ok(()),
+                        deacy::State::Disconnected => {
                             failure = Some(Error::PeerConnectionDisconnected);
                             grace.set(time::sleep(FAILURE_GRACE));
                         }
-                        datachannel_wrapper::ConnectionState::Failed => {
+                        deacy::State::Failed => {
                             failure = Some(Error::PeerConnectionFailed);
                             grace.set(time::sleep(FAILURE_GRACE));
                         }
                         // Final. If it failed first, that is the reason to give.
-                        datachannel_wrapper::ConnectionState::Closed => {
+                        deacy::State::Closed => {
                             break Err(failure.take().unwrap_or(Error::PeerConnectionClosed));
                         }
-                        datachannel_wrapper::ConnectionState::Connecting => failure = None,
+                        deacy::State::Connecting => failure = None,
                     },
-                    Some(_) => {}
-                    None => {
-                        break Err(std::io::Error::new(
-                            std::io::ErrorKind::UnexpectedEof,
-                            "peer connection event stream ended",
-                        )
-                        .into())
-                    }
+                    Some(deacy::Event::Description(_)) => {}
+                    Some(event) => early_events.push(event),
+                    None => break Err(failure.take().unwrap_or(Error::PeerConnectionClosed)),
                 },
                 // Incoming peer candidates over the websocket — best-effort: if
                 // the socket dies here the already-exchanged candidates usually
@@ -753,9 +680,7 @@ pub async fn connect(
                             // Logged rather than swallowed: a rejected candidate
                             // is invisible otherwise, and enough of them means a
                             // connection that never leaves `new`.
-                            if let Err(e) = peer_conn
-                                .add_remote_candidate(datachannel_wrapper::IceCandidate { candidate: c.candidate })
-                            {
+                            if let Err(e) = peer_conn.add_remote_candidate(&c.candidate) {
                                 log::warn!("signaling: peer candidate rejected: {e}");
                             }
                         },
@@ -782,22 +707,11 @@ pub async fn connect(
         ws::close(&mut signaling_stream).await;
         outcome?;
 
-        // The peer connection's event stream is otherwise dropped once we return,
-        // so a mid-match state change (the cause of a drop) would be invisible.
-        // Keep draining it on a detached task that logs connection-state changes
-        // for the life of the connection; it ends when the connection is dropped
-        // (the event sender goes away).
-        time::spawn(async move {
-            while let Some(ev) = event_rx.next().await {
-                if let datachannel_wrapper::PeerConnectionEvent::ConnectionStateChange(state) = ev {
-                    log::info!("pvp peer connection state: {state:?}");
-                }
-            }
-        });
-
         Ok(Connected {
-            channels: dcs,
             peer_conn,
+            channels: ids,
+            early_events,
+            is_offerer,
             local_dtls_fingerprint,
             peer_dtls_fingerprint,
         })

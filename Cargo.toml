@@ -7,9 +7,8 @@ license = "MPL-2.0"
 [features]
 default = ["client"]
 client = [
-  "dep:datachannel-wrapper",
+  "dep:deacy",
   "dep:url",
-  "dep:urlencoding",
   "dep:tokio",
   "dep:rand",
   # Native only; see the target tables below. Cargo resolves an
@@ -21,8 +20,7 @@ client = [
 proto = []
 
 [dependencies]
-datachannel-wrapper = { git = "https://github.com/tangobattle/datachannel-wrapper", optional = true }
-futures = "0.3"
+deacy = { git = "https://github.com/tangobattle/deacy", optional = true }
 futures-util = "0.3"
 http = "0.2"
 log = "0.4"
@@ -35,13 +33,12 @@ thiserror = "1"
 # already behind the per-target seam in `time`.
 tokio = { version = "1", features = ["macros", "sync"], optional = true }
 url = { version = "2", optional = true }
-urlencoding = { version = "2", optional = true }
 
 # Natively the websocket is tungstenite over rustls, which is what lets
 # the client set request headers.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-# The runtime halves of `time`: real timers and a real spawner.
-tokio = { version = "1", features = ["rt", "time"], optional = true }
+# The runtime half of `time`: real timers.
+tokio = { version = "1", features = ["time"], optional = true }
 tokio-tungstenite = { version = "0.20", features = [
   "rustls-tls-webpki-roots"
 ], optional = true }
@@ -51,7 +48,6 @@ tokio-tungstenite = { version = "0.20", features = [
 # wants a runtime a browser can't host (see `time`).
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 gloo-timers = { version = "0.3", features = ["futures"] }
-wasm-bindgen-futures = "0.4"
 tokio-tungstenite-wasm = { version = "0.8", optional = true }
 
 [build-dependencies]
