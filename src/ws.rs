@@ -36,7 +36,7 @@ mod imp {
             Ok((stream, _)) => Ok(stream),
             Err(tokio_tungstenite::tungstenite::Error::Http(e)) if e.status() == http::StatusCode::BAD_REQUEST => {
                 Err(crate::client::Error::server_abort(
-                    e.body().as_ref().map(|b| b.as_bytes()).unwrap_or_default(),
+                    e.body().as_ref().map(|b| b.as_slice()).unwrap_or_default(),
                 ))
             }
             Err(e) => Err(e.into()),

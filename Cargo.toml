@@ -42,7 +42,7 @@ urlencoding = { version = "2", optional = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # The runtime halves of `time`: real timers and a real spawner.
 tokio = { version = "1", features = ["rt", "time"], optional = true }
-tokio-tungstenite = { version = "0.16", features = [
+tokio-tungstenite = { version = "0.20", features = [
   "rustls-tls-webpki-roots"
 ], optional = true }
 
