@@ -44,12 +44,12 @@ mod imp {
     }
 
     pub async fn send_binary(stream: &mut Stream, bytes: Vec<u8>) -> Result<(), Error> {
-        stream.send(tokio_tungstenite::tungstenite::Message::Binary(bytes)).await
+        stream.send(tokio_tungstenite::tungstenite::Message::binary(bytes)).await
     }
 
     pub fn classify(message: tokio_tungstenite::tungstenite::Message) -> Frame {
         match message {
-            tokio_tungstenite::tungstenite::Message::Binary(d) => Frame::Binary(d),
+            tokio_tungstenite::tungstenite::Message::Binary(d) => Frame::Binary(d.into()),
             // Upon receiving a ping, tungstenite queues the pong itself;
             // responding here would double it.
             tokio_tungstenite::tungstenite::Message::Ping(_) => Frame::Ignored,

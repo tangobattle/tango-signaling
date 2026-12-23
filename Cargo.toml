@@ -14,6 +14,7 @@ client = [
   # Native only; see the target tables below. Cargo resolves an
   # optional dependency that isn't in the graph for this target to
   # nothing, so naming them here is safe on wasm32 too.
+  "dep:rustls",
   "dep:tokio-tungstenite",
   "dep:tokio-tungstenite-wasm"
 ]
@@ -22,7 +23,7 @@ proto = []
 [dependencies]
 deacy = { git = "https://github.com/tangobattle/deacy", optional = true }
 futures-util = "0.3"
-http = "0.2"
+http = "1"
 log = "0.4"
 prost = "0.14"
 rand = { version = "0.8", optional = true }
@@ -39,7 +40,9 @@ url = { version = "2", optional = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # The runtime half of `time`: real timers.
 tokio = { version = "1", features = ["time"], optional = true }
-tokio-tungstenite = { version = "0.20", features = [
+# (What gives tungstenite's rustls its cryptography: it picks none itself.)
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+tokio-tungstenite = { version = "0.28", features = [
   "rustls-tls-webpki-roots"
 ], optional = true }
 
