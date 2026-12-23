@@ -1,3 +1,8 @@
+/// The signaling protocol's version: this crate's. A client says it as it
+/// connects (`version=`), and a server of another line (`major.minor`)
+/// refuses it.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 #[cfg(feature = "client")]
 mod client;
 /// The signaling websocket, per target: tungstenite over rustls

@@ -1,5 +1,8 @@
 [package]
 name = "tango-signaling"
+# The signaling protocol: a client says it as it connects, and a server of
+# another major.minor refuses it. Bump the minor version when what the two say
+# to each other changes, and `VERSION` in tango-signaling-server with it.
 version = "0.1.0"
 edition = "2021"
 license = "MPL-2.0"

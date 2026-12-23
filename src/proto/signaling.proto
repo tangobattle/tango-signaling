@@ -13,7 +13,9 @@ message Packet {
   }
 
   message Start {
-    uint32 protocol_version = 1;
+    // Field 1 was the protocol version as a number. The client says its
+    // version as it connects, before any packet.
+    reserved 1;
     string offer_sdp = 2;
     bytes connection_id = 3;
   }

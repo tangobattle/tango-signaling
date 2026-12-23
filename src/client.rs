@@ -232,7 +232,6 @@ async fn establish(
     addr: &str,
     session_id: &str,
     use_relay: Option<bool>,
-    protocol_version: u32,
     connection_id: &[u8],
     channels: &[ChannelSpec],
 ) -> Result<
@@ -247,13 +246,13 @@ async fn establish(
 > {
     // Everything the server sees before the first frame goes in the query
     // string, on every target: a browser's `WebSocket` can't carry request
-    // headers, so putting the protocol version in one natively would just give
+    // headers, so putting the version in one natively would just give
     // the server two dialects of the same connection to understand.
     let mut url = url::Url::parse(addr)?;
     url.set_query(Some(
         &url::form_urlencoded::Serializer::new(String::new())
             .append_pair("session_id", session_id)
-            .append_pair("protocol_version", &format!("{protocol_version:x}"))
+            .append_pair("version", crate::VERSION)
             .finish(),
     ));
 
@@ -320,7 +319,6 @@ async fn establish(
         crate::proto::signaling::Packet {
             which: Some(crate::proto::signaling::packet::Which::Start(
                 crate::proto::signaling::packet::Start {
-                    protocol_version,
                     offer_sdp: offer_sdp.clone(),
                     connection_id: connection_id.to_vec(),
                 },
@@ -489,7 +487,6 @@ pub async fn connect(
     addr: &str,
     session_id: &str,
     use_relay: Option<bool>,
-    protocol_version: u32,
     channels: Vec<ChannelSpec>,
 ) -> Result<Connecting, Error> {
     // A stable id for this logical connection attempt, sent with every `Start`.
@@ -506,7 +503,7 @@ pub async fn connect(
     let mut backoff = MIN_RECONNECT_BACKOFF;
     let mut attempt = 1;
     let (mut signaling_stream, mut peer_conn, mut ids, mut local_sdp, early_candidates) = loop {
-        match establish(addr, session_id, use_relay, protocol_version, &connection_id, &channels).await {
+        match establish(addr, session_id, use_relay, &connection_id, &channels).await {
             Ok(established) => break established,
             Err(e) if attempt < INITIAL_DIAL_ATTEMPTS && is_transient(&e) => {
                 log::warn!("signaling dial attempt {attempt} failed ({e}); retrying in {backoff:?}");
@@ -554,7 +551,6 @@ pub async fn connect(
                             &addr,
                             &session_id,
                             use_relay,
-                            protocol_version,
                             &connection_id,
                             &channels,
                         )
